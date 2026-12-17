@@ -9,25 +9,26 @@ import re
 import shutil
 import threading
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from scipy.signal import fftconvolve
 
-from ssc import cache
-from ssc.audio import (audio_duration, list_audio_files, load_audio,
-                       load_audio_many)
+from ssc import cache, config
+from ssc.audio import (AudioTimeout, audio_duration, list_audio_files,
+                       load_audio, load_audio_many)
 from ssc.config import (BANK, BATCH_WINDOWS, COARSE_BANDS, COARSE_DTYPE,
 COARSE_BYTES_PER_FRAME, COARSE_CHECKPOINT_BYTES,
                         COARSE_HOP,
-                        COARSE_MIN_FRAMES, COARSE_NFFT, COARSE_PER_MEMBER,
-                        ENERGY_FLOOR, EPS, FINE_CANDIDATES, FINE_MAX_TOTAL,
+                        COARSE_MIN_FRAMES, COARSE_NFFT,
+                        ENERGY_FLOOR, EPS,
                         FINE_MIN_SAMPLES, FINE_PAD, HOP,
                         INDEX_BYTES_PER_FILE,
                         INDEX_BYTES_PER_SECOND, INDEX_SIZE_WARN,
                         INDEX_VERSION, LOCAL_EXCLUSION, LOCAL_REFINE,
                         MIN_STD_FLOOR,
-                        MIN_STD_RATIO, REF_TAIL_PAD, SAMPLE_RATE)
+                        MIN_STD_RATIO, PRECISE_GROUP_TIMEOUT,
+                        PRECISE_READ_TIMEOUT, REF_TAIL_PAD, SAMPLE_RATE)
 from ssc.features import (PreparedRef, build_views, coarse_logmel, frame_center,
                           frame_correlations, logmel_bank, prepare_ref,
                           similarity_at, time_delta)
@@ -319,9 +320,12 @@ class CoarseIndex:
                 pass
 
         # the files already in the cache need nothing computed, so the bar
-        # starts where the work really starts
+        # starts where the work really starts; they are also left out of the
+        # rate (baseline), because counting them as work done in the first
+        # instant made an incremental build claim thousands of files a second
+        # and promise an ETA of zero
         bar = Progress(todo_total + self._cached, text="building index",
-                       done=self._cached).start()
+                       done=self._cached, baseline=self._cached).start()
         self.skipped = []
         fresh = 0
         try:
@@ -356,9 +360,13 @@ class CoarseIndex:
                 audio = load_audio(lf.path)
             except (RuntimeError, OSError) as exc:
                 self.skipped.append(lf.path)
-                why = (" ".join(str(exc).split())[:150] or exc.__class__.__name__)
+                why = (" ".join(str(exc).split())[:150]
+                       or exc.__class__.__name__)
                 print(f"  WARNING: skipping {os.path.basename(lf.path)} — the "
                       f"file cannot be read: {why.rstrip(': ')}", flush=True)
+                # a file that could not be read still cost the time of trying,
+                # and the bar has to reach its end whatever became of it
+                bar.step()
                 return lf.name, None
             data, energy = coarse_logmel(audio)
             _save_pair(folder_path, bin_name, data.astype(COARSE_DTYPE), energy)
@@ -801,6 +809,32 @@ def _coarse_peaks(prof: np.ndarray, count: int) -> List[int]:
     return picked
 
 
+def peaks_per_file(duration: float, depth: float = None) -> int:
+    """
+    How many coarse peaks one file may offer.
+
+    One per five minutes of audio, so a long file is not represented by a
+    single strong moment alone, scaled by --depth. A file always offers at
+    least one, and a depth of 1.5 or more lifts even the shortest file to two.
+    """
+    if depth is None:
+        depth = config.FINE_DEPTH
+    return max(1, int(round(depth)),
+               int(round(duration * depth / config.FINE_DEPTH_SECONDS)))
+
+
+def coarse_budget(n_rough: int) -> int:
+    """How many of the coarse search's n_rough peaks go to the precise pass."""
+    return max(config.FINE_BUDGET_MIN,
+               int(round(n_rough * config.FINE_BUDGET_FRACTION)))
+
+
+def library_rough(entries) -> Tuple[int, int]:
+    """(peaks the coarse search will keep, how many of them are verified)."""
+    n_rough = sum(peaks_per_file(e.duration) for e in entries)
+    return n_rough, coarse_budget(n_rough)
+
+
 def fine_window(entry: CoarseEntry, t_guess: float,
                 duration: float) -> Tuple[float, str, float]:
     """
@@ -824,8 +858,8 @@ def fine_verify(entry: CoarseEntry, t_guess: float, duration: float,
     """
     start, path, want = fine_window(entry, t_guess, duration)
     return fine_check(load_audio(path, sr=SAMPLE_RATE, start=start,
-                                 duration=want), start, t_guess, duration,
-                      qviews)
+                                 duration=want, timeout=PRECISE_READ_TIMEOUT),
+                      start, t_guess, duration, qviews)
 
 
 def fine_check(x: np.ndarray, start: float, t_guess: float, duration: float,
@@ -881,6 +915,11 @@ def fine_check(x: np.ndarray, start: float, t_guess: float, duration: float,
     return start + best_k * HOP / SAMPLE_RATE, similarity, support
 
 
+def scan_workers(workers: int) -> int:
+    """How many threads the scan and the precise pass really use (0 = auto)."""
+    return workers if workers > 0 else max(1, (os.cpu_count() or 2) - 1)
+
+
 def coarse_search(index: CoarseIndex, query_x: np.ndarray,
                   qfeats: Dict[Tuple[int, int], np.ndarray],
                   duration: float, verbose: bool = False
@@ -899,8 +938,9 @@ def coarse_search_many(
                                 float]],
         progress: Sequence = None,
         verify=None,
-        walk_done=None) -> List[Tuple[List[CoarseCandidate],
-                                     List[CoarseCandidate]]]:
+        walk_done=None,
+        workers: int = 1) -> List[Tuple[List[CoarseCandidate],
+                                        List[CoarseCandidate]]]:
     """
     The same two-pass search for several queries at once - which is what a pitch
     sweep is: every shift of a query is a query of its own - with ONE walk over
@@ -925,19 +965,36 @@ def coarse_search_many(
     added its time and its rate to it, and say it had read the files slower than
     it did.
 
+    `workers` is how many files are scanned at once and how many groups of the
+    precise pass are checked at once: 0 picks a count automatically (the
+    default), 1 does one at a time (the only order that can be debugged line by
+    line), and any other number is that many threads. The work is numpy and
+    file reads, both of which release the interpreter lock, so threads do speed
+    it up; the results are merged in the order of the index and of the windows,
+    which is what makes the output identical to a one-thread pass.
+
     Returns one (precise, rough) pair per query, in the order they came in.
     """
     qviews_coarse = [coarse_views(x) for x, _f, _d in queries]
     qviews_full = [build_views(f) for _x, f, _d in queries]
+    # how many peaks each file may offer is a property of the file, not of the
+    # query; the budget is a share of all of them, so both are worked out once
+    counts = {e.name: peaks_per_file(e.duration) for e in index.entries}
+    n_rough = sum(counts.values())
+    budget = coarse_budget(n_rough)
     # a query longer than a file cannot be compared with it at all; knowing the
     # shortest query of the batch saves reading a file none of them fits in
     shortest = [min(Q.shape[0] for Q in qc.values()) for qc in qviews_coarse]
     rough: List[List[CoarseCandidate]] = [[] for _ in queries]
-    for entry in index.entries:
+    nworkers = scan_workers(workers)
+
+    def scan_entry(entry: CoarseEntry) -> List[List[CoarseCandidate]]:
+        """The rough candidates one file offers every query of the batch."""
+        found: List[List[CoarseCandidate]] = [[] for _ in queries]
         if progress is not None:
             progress.step()
         if not any(s <= entry.n_coarse for s in shortest):
-            continue
+            return found
         feats, energy = index.load_entry(entry)
         n = min(entry.n_coarse, feats.shape[0])
         side = CoarseSide(n, energy[:n])
@@ -946,27 +1003,41 @@ def coarse_search_many(
             if shortest[i] > n:
                 continue
             prof = _scan_side(feats, side, qc)
-            for k in _coarse_peaks(prof, COARSE_PER_MEMBER):
-                rough[i].append(CoarseCandidate(
+            for k in _coarse_peaks(prof, counts[entry.name]):
+                found[i].append(CoarseCandidate(
                     file_name=entry.name, time=k * COARSE_HOP / SAMPLE_RATE,
                     coarse_z=float(prof[k])))
-        del feats, energy, side
+        return found
+
+    if nworkers > 1 and len(index.entries) > 1:
+        # one file per task, merged in index order: the rough lists are the
+        # same ones the loop below would have built
+        with futures.ThreadPoolExecutor(max_workers=nworkers) as pool:
+            per_file = list(pool.map(scan_entry, index.entries))
+        for found in per_file:
+            for i, lst in enumerate(found):
+                rough[i].extend(lst)
+    else:
+        for entry in index.entries:
+            for i, lst in enumerate(scan_entry(entry)):
+                rough[i].extend(lst)
     if walk_done is not None:
         walk_done()
     # the shortlists are drawn for the whole batch before the first window is
     # read, so that the precise pass knows how many it is going to read: that
     # number is what its bar counts, and guessing it would leave a bar that
     # fills past the end
-    picked = [_shortlist(r) for r in rough]
+    picked = [_shortlist(r, budget) for r in rough]
     bar = verify(sum(len(p) for p in picked)) if verify is not None else None
     try:
         fine: List[List[CoarseCandidate]] = [[] for _ in picked]
         # The windows of every shortlisted candidate of the whole batch, read
         # together: one ffmpeg for a group of them instead of one each, which is
         # where most of the time of the precise pass went (see BATCH_WINDOWS).
-        # The candidates are walked in order and only one group's worth of audio
-        # is held at a time - a batch of 36 shifts has 4608 of them, and holding
-        # every window would cost a gigabyte.
+        # The candidates are walked in order; the serial pass holds one group's
+        # worth of audio at a time (a parallel one holds as many groups as it
+        # has workers) - a batch of 36 shifts has 4608 candidates, and holding
+        # all of them would cost a gigabyte.
         plan = []
         for i, (_x, _f, dur) in enumerate(queries):
             for c in picked[i]:
@@ -982,35 +1053,139 @@ def coarse_search_many(
                 alone = start + want > entry.duration - 4.0 / SAMPLE_RATE
                 plan.append((i, c, dur, start, path, want, alone))
 
-        audio: List[Optional[np.ndarray]] = [None] * len(plan)
-        group: List[int] = []
+        # A window ffmpeg cannot decode at all is not a reason to lose the
+        # whole search. The usual case is a file whose middle or tail is
+        # damaged: the beginning decodes, so the file is indexed and the coarse
+        # pass points at moments that turn out to be garbage, and a seek there
+        # comes back empty (rc 0, nothing on stdout, "Header missing" on
+        # stderr). Such a moment is reported with r=-1 - the number the program
+        # already uses for "not measurable" - and the run goes on, because the
+        # rest of the collection and the undamaged part of this same file still
+        # have an answer in them.
+        unreadable: Dict[str, int] = {}
+        # files whose read has already overrun once: a second wait cannot make
+        # them readable, and one such file can hold many candidates
+        timed_out: Set[str] = set()
 
-        def read_group(keys: List[int]) -> None:
-            got = load_audio_many([(plan[k][4], plan[k][3], plan[k][5])
-                                   for k in keys])
+        def read_one(key: int) -> Optional[np.ndarray]:
+            _i, _c, _d, start, path, want, _alone = plan[key]
+            if path in timed_out:
+                return None
+            try:
+                return load_audio(path, sr=SAMPLE_RATE, start=start,
+                                  duration=want, timeout=PRECISE_READ_TIMEOUT)
+            except AudioTimeout:
+                timed_out.add(path)
+                return None
+            except (RuntimeError, OSError):
+                return None
+
+        def read_group(keys: List[int]) -> List[Optional[np.ndarray]]:
+            try:
+                got = load_audio_many(
+                    [(plan[k][4], plan[k][3], plan[k][5]) for k in keys],
+                    timeout=PRECISE_READ_TIMEOUT,
+                    batch_timeout=PRECISE_GROUP_TIMEOUT,
+                    skip=timed_out)
+            except (RuntimeError, OSError):
+                # the batched form answers all of them or none, so fall back to
+                # reading one at a time: the sound ones are still read and only
+                # the damaged ones are left out
+                got = [read_one(k) for k in keys]
+            if len(got) < len(keys):
+                # defensive: every candidate must be counted by the bar, even
+                # if a reader ever comes back short
+                got = list(got) + [None] * (len(keys) - len(got))
+            return got
+
+        def check_group(keys: List[int],
+                        got: Sequence[Optional[np.ndarray]],
+                        bad: Dict[str, int]
+                        ) -> List[Tuple[int, CoarseCandidate]]:
+            """The precise answer for one group, in the order the keys came in."""
+            out: List[Tuple[int, CoarseCandidate]] = []
             for k, x in zip(keys, got):
-                audio[k] = x
-
-        for at, item in enumerate(plan):
-            _i, _c, _d, start, path, want, alone = item
-            if alone:
-                audio[at] = load_audio(path, sr=SAMPLE_RATE, start=start,
-                                       duration=want)
-                continue
-            group.append(at)
-            if len(group) >= BATCH_WINDOWS:
-                read_group(group)
-                group = []
-        if group:
-            read_group(group)
-
-        for (i, c, dur, start, _path, _want, _alone), x in zip(plan, audio):
-            t, sim, support = fine_check(x, start, c.time, dur, qviews_full[i])
-            fine[i].append(CoarseCandidate(
-                file_name=c.file_name, time=c.time, coarse_z=c.coarse_z,
-                similarity=sim, frame_support=support, refined_time=t))
+                i, c, dur, start, _path, _want, _alone = plan[k]
+                if x is None:
+                    bad[c.file_name] = bad.get(c.file_name, 0) + 1
+                    out.append((k, CoarseCandidate(
+                        file_name=c.file_name, time=c.time,
+                        coarse_z=c.coarse_z, similarity=-1.0,
+                        frame_support=0.0, refined_time=c.time)))
+                else:
+                    t, sim, support = fine_check(x, start, c.time, dur,
+                                                 qviews_full[i])
+                    out.append((k, CoarseCandidate(
+                        file_name=c.file_name, time=c.time,
+                        coarse_z=c.coarse_z, similarity=sim,
+                        frame_support=support, refined_time=t)))
             if bar is not None:
-                bar.step()
+                # the whole group is one unit of work: its windows were read
+                # together, so counting them one by one would charge the read
+                # of the group to its first candidate and report a rate that
+                # never happened
+                bar.step(len(keys))
+            return out
+
+        def groups() -> List[Tuple[List[int], bool]]:
+            """The groups of the precise pass, in the order it reads them."""
+            out: List[Tuple[List[int], bool]] = []
+            group: List[int] = []
+            for at, item in enumerate(plan):
+                if item[6]:             # a window that runs past its file
+                    out.append(([at], True))
+                    continue
+                group.append(at)
+                if len(group) >= BATCH_WINDOWS:
+                    out.append((group, False))
+                    group = []
+            if group:
+                out.append((group, False))
+            return out
+
+        work = groups()
+        if nworkers > 1 and len(work) > 1:
+            def run_group(item: Tuple[List[int], bool]
+                          ) -> Tuple[List[Tuple[int, CoarseCandidate]],
+                                     Dict[str, int]]:
+                keys, alone = item
+                got = [read_one(keys[0])] if alone else read_group(keys)
+                bad: Dict[str, int] = {}
+                return check_group(keys, got, bad), bad
+
+            # A group is one ffmpeg and the feature banks of its windows, so a
+            # worker holds one group of audio, not the whole batch. The
+            # results are merged in the order the groups were read in, which is
+            # what keeps the precise answers in the same order as a one-worker
+            # pass.
+            with futures.ThreadPoolExecutor(max_workers=nworkers) as pool:
+                checked = list(pool.map(run_group, work))
+            for out, bad in checked:
+                for k, c in out:
+                    fine[plan[k][0]].append(c)
+                for name, count in bad.items():
+                    unreadable[name] = unreadable.get(name, 0) + count
+        else:
+            # Read a group, check it, then ask for the next: the bar moves as
+            # the windows come in instead of standing at zero while every
+            # window of the batch is read, and only one group's audio is alive
+            # at a time.
+            for keys, alone in work:
+                got = [read_one(keys[0])] if alone else read_group(keys)
+                for k, c in check_group(keys, got, unreadable):
+                    fine[plan[k][0]].append(c)
+
+        # Said once per file, not once per window: a damaged tail can hold many
+        # shortlisted moments, and the reader needs to know that the file is
+        # hurt, not to read the same warning a hundred times.
+        for name, count in unreadable.items():
+            print(f"  WARNING: {name}: {count} window(s) could not be decoded "
+                  f"— the file is damaged there; those moments were not "
+                  f"compared", flush=True)
+        for name in sorted(timed_out):
+            print(f"  WARNING: {name}: a window read did not finish in "
+                  f"{PRECISE_READ_TIMEOUT:g} s — the file is very slow or "
+                  f"stuck there; its later windows were skipped", flush=True)
         for f in fine:
             f.sort(key=lambda c: -c.similarity)
         return list(zip(fine, rough))
@@ -1019,34 +1194,40 @@ def coarse_search_many(
             bar.close()
 
 
-def _shortlist(rough: List[CoarseCandidate]) -> List[CoarseCandidate]:
-    """What the coarse pass shortlists out of its own rough candidates."""
-    rough.sort(key=lambda c: -c.coarse_z)
+def _shortlist(rough: List[CoarseCandidate],
+               budget: int) -> List[CoarseCandidate]:
+    """
+    What the coarse pass shortlists out of its own rough candidates.
 
-    # The coarse z of one file is NOT comparable with the z of another: it is a
-    # z-score inside that file's own profile, so a flat, repetitive file hands
-    # out a high z for a mediocre peak, while a busy file has to be much better
-    # in absolute terms to reach the same number. Ranking purely by z therefore
-    # lets a handful of files push the true one out of the budget. Measured on
-    # a 20-query set: the file that really holds the sample was rank 4 of 71 by
-    # z for one query and rank 56 for another — and in the precise pass that
-    # same candidate was the best match of all (r=0.729 against 0.535).
-    #
-    # So every file offers its best peak first, and only then do the second,
-    # third, ... peaks of any file compete. That is what the coarse stage is
-    # asked for: recall, not precision — the precise pass decides.
+    By default this is simply the `budget` highest coarse z. The coarse search
+    already gives every file as many peaks as its length earns (see
+    peaks_per_file), so the question is which peaks are the strongest, not
+    which files they belong to.
+
+    --roundrobin restores the older order: every file offers its best peak
+    before any file offers its second. The coarse z of one file is NOT
+    comparable with the z of another: it is a z-score inside that file's own
+    profile, so a flat, repetitive file hands out a high z for a mediocre peak,
+    while a busy file has to be much better in absolute terms to reach the same
+    number. Ranking purely by z therefore lets a handful of such files push the
+    true one out of the budget. Measured on a 20-query set: the file that really
+    holds the sample was rank 4 of 71 by z for one query and rank 56 for another
+    — and in the precise pass that same candidate was the best match of all
+    (r=0.729 against 0.535). Round-robin is what keeps that from happening, at
+    the cost of depth inside a file.
+    """
+    rough.sort(key=lambda c: -c.coarse_z)
+    if not config.ROUND_ROBIN:
+        return rough[:budget]
     by_file: Dict[str, List[CoarseCandidate]] = {}
     for c in rough:
-        lst = by_file.setdefault(c.file_name, [])
-        if len(lst) < COARSE_PER_MEMBER:
-            lst.append(c)
-    budget = min(len(rough), max(FINE_CANDIDATES * 2,
-                                 min(len(by_file), FINE_MAX_TOTAL)))
+        by_file.setdefault(c.file_name, []).append(c)
     picked: List[CoarseCandidate] = []
-    for round_no in range(COARSE_PER_MEMBER):
+    rounds = max((len(v) for v in by_file.values()), default=0)
+    for round_no in range(rounds):
         if len(picked) >= budget:
             break
-        for name, lst in by_file.items():        # insertion order = z order
+        for lst in by_file.values():        # insertion order = z order
             if len(picked) >= budget:
                 break
             if round_no < len(lst):

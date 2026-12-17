@@ -11,3 +11,8 @@ dist/
 
 # the index the program keeps between runs
 cache*/
+
+# what the window writes next to the program: saved lists and the lists of an
+# over-long command line
+collections/
+temp/

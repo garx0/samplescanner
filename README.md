@@ -95,22 +95,31 @@ clear the `cache` folder). The index takes 4.2 KBytes per second of audio
 
 **What may be picked**, for both the query and the library:
 
-* one or several audio files (Ctrl and Shift pick several at once);
-* one or several folders (Ctrl and Shift pick several at once);
-* a **text file** with a list of files/folders/glob patterns, one entry per line.
+* audio file(s) and/or folder(s);
+* a **text file** with a list of files/folders/glob patterns/other text files, one entry per line.
   Blank lines and everything after a `#` are ignored. A relative entry counts
   from the folder of that text file, so a list can be moved together with the
-  collection it describes. To pick a text file in the window, switch the file type
-  in the dialog from `Audio` to `Text`.
+  collection it describes.
+  To pick a text file in the window, switch the file type
+  in the dialog from `Audio` to `Text`. (Text files inside selected folders are ignored however);
+* **Save collection** / **Load collection**, under either list: the picked paths
+  are written to a text file in `collections` folder next to the program, and can be loaded into
+  a query/search afterwards. It is the same kind of list as above, so it can also be edited by hand.
+
+Audio is found by extension — `.wav`, `.mp3`, `.flac`, `.ogg`/`.oga`, `.opus`,
+`.m4a`, `.aac`, `.wma`, `.aiff`/`.aif`, `.ape`, `.mp4`, `.wv` — and decoded by
+ffmpeg.
 
 ## Where it writes
 
 SampleScanner only writes into the folder the program is started from: into
-`cache` (the cache it builds once per collection) and `results` (one folder per
-run, holding a `log_….txt` with everything the run printed, and the audio
-fragments it cut out). With the ready exe that folder is the one the exe is in;
-from source code it is the folder you run the command in, so start it from the
-unpacked archive — that is where those two folders belong.
+`cache` (the cache it builds once per collection), `results` (one folder per
+run, holding a `log_….txt` with everything the run printed, wav files with the
+fragments it cut out, and a `candidates_….txt` with all last-stage candidates ranked), and
+`collections` (manually saved text files with user's files and folders picks).
+With the ready exe that folder is the one the exe is in; from source code it is the folder you run the
+command in, so start it from the unpacked archive — that is where those folders
+belong.
 
 That folder must be **writable**. Don't unpack the archive into
 `C:\Program Files`, `/Applications`, a folder of another user, or onto a
@@ -119,26 +128,27 @@ isn't writable).
 
 ## How the search works
 
-Two passes: a cheap one over an index of the whole collection, and an exact one
+Two passes: a cheap one over an index of the whole collection (the index files, aka cache), and an exact one
 over a handful of places it points at (the actual audio).
 
-**Preparation.** Every file — the collection and the query alike — is decoded to 
+**Preparation.** Every file — the collection and the query alike — is decoded to
 **22050 Hz mono**. The query is trimmed of silence and resampled by
 the pitch shift.
 
 **The index** (built once per collection, kept on disk next to the program). For
 each file: a **log-mel spectrogram in 48 bands**, one frame every 23 ms, plus the
 **energy of each frame**. Two small `.npy` files per track — the whole index of
-a large collection is a couple of gigabytes (33.6 kbps) instead of the dozens 
+a large collection is a couple of gigabytes (33.6 kbps) instead of the dozens
 of gigabytes the audio itself takes.
 
 **The coarse pass.** The query's log-mel profile, normalised, is correlated
 against the profiles of the indexed files; a check on the frame energy throws
 away the windows that plainly do not sound like the query. The peaks of that
-correlation are the candidates: at most a few places per file, and **24
-candidates in total** go on to the next pass. This pass never touches the audio.
+correlation are the candidates: a file may offer ~1 peak per 5 minutes of
+audio, scaled by `--depth` (default 1); the strongest 8 % of all of them — at
+least 128 — go on to the next pass (strength is `z` in the report). This pass never touches the audio.
 
-**The precise pass.** For those 24 places the original files are re-read around
+**The precise pass.** For those places the original files are re-read around
 the candidate position, the full feature bank is computed (log-mel at several
 resolutions, one frame every 5.8 ms), and the query is compared with what was
 read by **cosine similarity**. That is the `r` in the report.
@@ -165,6 +175,9 @@ margin ≥ 0.08 — because having the audio to listen to is useful even when th
 program is not sure.
 
 **Pitch.** The query is tried at every shift in the range, and each shift is a
-query of its own: whole semitones first, then the fractions (if step smaller 
-than 1 is selected), so that a sample which is not at a whole semitone is still 
-found, but only after the likely places have been checked.
+query of its own: whole semitones first, then the fractions (if step smaller
+than 1 is selected), so that a sample which is not at a whole semitone is still
+found, but only after the likely places have been checked. In default "lazy" mode,
+the search for a query stops at first pitch where a confident match was found. Use
+non-lazy mode (`--nonlazy`) to search through all pitches anyway (may be useful if
+the library contains different tracks using the same sample, for example).

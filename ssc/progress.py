@@ -52,23 +52,35 @@ class Progress:
     def __init__(self, total: int, text: str = "", width: int = 26,
                  stream: Optional[TextIO] = None,
                  interval: float = INTERVAL, done: int = 0,
-                 unit: str = "file"):
+                 baseline: int = 0, unit: str = "file",
+                 unit_one: Optional[str] = None):
         self.total = max(0, int(total))
         self.text = text
         self.width = max(4, width)
         self.out = sys.stdout if stream is None else stream
         self.interval = interval
         self.done = max(0, int(done))
+        # How much of `done` was already done when the bar started, and so cost
+        # none of this bar's time. A build that finds half of a collection in
+        # the cache starts its bar at half, and counting that half as work done
+        # in the first instant made the speed read as thousands of files a
+        # second and the time left as zero. The position of the bar still
+        # covers the whole job; the rate and the estimate cover only the work
+        # that is actually being timed.
+        self.baseline = min(self.done, max(0, int(baseline)))
         # what is being counted, so that the rate says it: the walk counts files
         # of the collection, the precise pass counts the windows it reads out of
         # them, and "12.4 file/s" over a row of windows would be a lie about
-        # what the bar is doing
+        # what the bar is doing. `unit_one` is the same thing in the singular,
+        # for the slow form ("40.0 s/candidate" and not "s/candidates").
         self.unit = unit
+        self.unit_one = unit if unit_one is None else unit_one
         self._lock = threading.Lock()
         self._start = time.perf_counter()
         self._drawn_at = 0.0
         self._drawn_len = 0
         self._last_line = ""
+        self._drawn_done: Optional[int] = None
         self._live = _is_a_terminal(self.out)
 
     # ---------- the line itself ----------
@@ -85,10 +97,21 @@ class Progress:
         # the same guess tqdm makes: what is done so far took this long, so
         # what is left of it will take about as much again. With nothing done
         # yet there is nothing to guess from, and the line says no ETA at all.
-        left = (f"  ETA {fmt_elapsed(elapsed / done * (total - done))}"
-                if done and total and done < total else "")
-        rate = (f"  {done / elapsed:.1f} {self.unit}/s"
-                if done and elapsed > 0.3 else "")
+        # The part of `done` that came from the cache is left out of both: it
+        # was not done by this bar, and letting it in would claim a speed that
+        # never happened.
+        worked = max(0, done - self.baseline)
+        speed = (worked / elapsed) if worked and elapsed > 0.3 else 0.0
+        left = (f"  ETA {fmt_elapsed(elapsed / worked * (total - done))}"
+                if speed and total and done < total else "")
+        if not speed:
+            rate = ""
+        elif speed >= 0.1:
+            rate = f"  {speed:.1f} {self.unit}/s"
+        else:
+            # "0.0 file/s" says nothing about a slow job; the useful number is
+            # how long one file takes
+            rate = f"  {elapsed / worked:.1f} s/{self.unit_one}"
         parts = [p for p in (self.text, bar, count,
                              fmt_elapsed(elapsed) + rate + left) if p]
         return " ".join(parts)
@@ -116,12 +139,14 @@ class Progress:
                 return
             self._drawn_at = now
             self._last_line = line
+            self._drawn_done = self.done
             flash(line)
             return
         if not force and now - self._drawn_at < REFRESH:
             return
         self._drawn_at = now
         self._last_line = line
+        self._drawn_done = self.done
         # what is left of a longer line has to be rubbed out, or the bar grows
         # to the right with every step
         pad = max(0, self._drawn_len - len(line))
@@ -139,7 +164,9 @@ class Progress:
         """One unit of the work is done."""
         with self._lock:
             self.done += n
-        self._draw()
+            # drawing under the same lock keeps two workers of a pool from
+            # writing their bars into each other on a terminal
+            self._draw()
 
     def close(self) -> None:
         """
@@ -150,6 +177,16 @@ class Progress:
         the same holds for a job that died half way: what it managed is what the
         last line says.
         """
+        if (self.total > 0 and self.done >= self.total
+                and self._drawn_done == self.done):
+            # A worker of a pool may have drawn the finished bar a moment
+            # before close() was called; the elapsed time in the line has
+            # changed since, so comparing the text alone would print the same
+            # 100% line twice.
+            if self._live and self._drawn_len:
+                self._drawn_len = 0
+                self._write("\n")
+            return
         if self._line() == self._last_line:
             if self._live and self._drawn_len:
                 self._drawn_len = 0

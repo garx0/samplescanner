@@ -173,9 +173,12 @@ def selftest(search_folder: str, n_cases: int = 12, seed: int = 0,
     print(f"Sources: {search_folder}   distortion mode: {severity}")
     print("Positive cases: the query is cut from a random place in a track and "
           "distorted (EQ, reverb, noise, saturation, \"vinyl\"). It is expected "
-          "that this very file is found; the moment — either accurate to 50 ms, "
-          "or one of the occurrences, if the fragment repeats in the track "
-          "(break/loop).")
+          "that this very recording is found; the moment — either accurate to "
+          "50 ms, or one of the occurrences, if the fragment repeats in the "
+          "track (break/loop). A collection may hold the same recording in two "
+          "files (an album kept as both mp3 and opus, say): the search calls "
+          "those copies equivalent, and finding the moment in the twin counts "
+          "the same as finding it in the file the query came from.")
     print("Negative cases: (1) a query that is definitely not in the collection "
           "(a synthetic signal) — the program must not report a confident "
           "match; (2) the same query without its file — this check is "
@@ -192,9 +195,9 @@ def selftest(search_folder: str, n_cases: int = 12, seed: int = 0,
         """Common run of one case: the candidate, the margins and the query views."""
         trimmed, shift = trim_silence(degraded, SAMPLE_RATE)
         qf = logmel_bank(trimmed)
-        best, final, _ = find_match(index_, qf)
-        m_local, m_file, _equiv = _margins(best, final)
-        return best, m_local, m_file, shift, build_views(qf)
+        best, final, _, _coarse = find_match(index_, qf)
+        m_local, m_file, equiv = _margins(best, final)
+        return best, m_local, m_file, equiv, shift, build_views(qf)
 
     for case in range(n_cases):
         src = index.sources[case % len(index.sources)]
@@ -209,7 +212,7 @@ def selftest(search_folder: str, n_cases: int = 12, seed: int = 0,
         y = degrade(raw, SAMPLE_RATE, rng, severity=severity)
 
         # --- positive case: the source is in the index ---
-        best, m_local, m_file, shift, qviews = run_case(index, y)
+        best, m_local, m_file, equiv, shift, qviews = run_case(index, y)
         truth = start + shift
         got = best.exact_frame * HOP / SAMPLE_RATE + shift
         err = abs(got - truth)
@@ -219,20 +222,32 @@ def selftest(search_folder: str, n_cases: int = 12, seed: int = 0,
             abs(t + shift - truth) <= 0.05 for t, _ in best.occurrences)
         looping = bool(best.occurrences and len(best.occurrences) > 1)
         same_file = best.file_name == src.name
+        # A collection may hold the same recording in more than one file — an
+        # album kept as both mp3 and opus, say. The search itself calls those
+        # copies equivalent (the verdict prints them all as correct answers),
+        # and finding the moment in the twin is finding it: the two files are
+        # one recording on one timeline, so the position is checked the same.
+        same_recording = same_file or src.name in {
+            c.file_name for c in (equiv or [])}
         # if the track holds another equal-quality occurrence of the same
         # material, picking it instead of the original is not an error: we
         # check that the true place was among the variants with a comparable
         # similarity
         sim_truth = (similarity_at_time(index, src.name, qviews, truth)
-                     if same_file else -1.0)
+                     if same_recording else -1.0)
         alt_ok = sim_truth >= best.similarity - 0.05
-        good = same_file and (err <= 0.05 or equivalent or alt_ok)
+        good = same_recording and (err <= 0.05 or equivalent or alt_ok)
         margin_eff = m_file if looping else min(m_local, m_file)
         total += 1
         ok += int(good)
         pos_r.append(best.similarity)
         pos_m.append(margin_eff)
-        note = "same file" if same_file else best.file_name[:20]
+        if same_file:
+            note = "same file"
+        elif same_recording:
+            note = f"same recording ({best.file_name[:20]})"
+        else:
+            note = best.file_name[:20]
         if equivalent:
             note += f", equivalent occurrence (repeat ~{best.period:.2f} s)"
         elif alt_ok and err > 0.05:
@@ -254,7 +269,7 @@ def selftest(search_folder: str, n_cases: int = 12, seed: int = 0,
             reduced = SearchIndex(
                 folder=index.folder,
                 sources=[s for s in index.sources if s.name != src.name])
-            best2, ml2, mf2, _sh, _qv = run_case(reduced, y)
+            best2, ml2, mf2, _eq2, _sh, _qv = run_case(reduced, y)
             neg_r.append(best2.similarity)
             neg_m.append(min(ml2, mf2))
             print(f"  [i] (file absent) r={best2.similarity:.3f} "
@@ -264,7 +279,7 @@ def selftest(search_folder: str, n_cases: int = 12, seed: int = 0,
     # --- strict negative case: the signal is not in the collection at all ---
     for _ in range(3):
         y = _synthetic_noise(rng, dur=float(rng.uniform(0.3, 1.5)))
-        best, m_local, m_file, _sh, _qv = run_case(index, y)
+        best, m_local, m_file, _eq, _sh, _qv = run_case(index, y)
         margin_eff = min(m_local, m_file)
         confident = best.similarity >= 0.55 and margin_eff >= 0.12
         total += 1

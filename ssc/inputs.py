@@ -10,6 +10,7 @@ from ssc.config import AUDIO_EXTENSIONS
 from ssc.format import safe_stem
 from ssc.paths import (exists as _exists, is_dir as _is_dir, is_file as _is_file,
                        long_form as _long_form, plain)
+from ssc.textlist import read_source_list
 
 def _has_glob_magic(spec: str) -> bool:
     return any(c in spec for c in "*?[")
@@ -34,33 +35,6 @@ def _is_pattern(path: str) -> bool:
     return not _exists(path)
 
 
-def read_source_list(path: str) -> List[str]:
-    """
-    Reads a text file that lists what to search: folders, files and glob
-    patterns, one per line. Blank lines and lines starting with '#' are ignored,
-    and everything after a '#' on a line is treated as a comment — so a path
-    that really contains '#' has to be quoted with double quotes.
-
-    A relative entry counts from the folder of this file, not from wherever the
-    program happens to be started — see _against.
-    """
-    try:
-        with open(path, "r", encoding="utf-8-sig") as f:
-            raw = f.read()
-    except OSError as exc:
-        raise FileNotFoundError(f"Could not read the list {path}: {exc}")
-    out: List[str] = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if len(line) > 1 and line[0] in "\"'" and line[-1] == line[0]:
-            line = line[1:-1].strip()          # a quoted path may contain '#'
-        elif "#" in line:
-            line = line.split("#", 1)[0].strip()
-        if line:
-            out.append(line)
-    return out
-
-
 def _against(list_path: str, entries: List[str]) -> List[str]:
     """
     Works out where the entries of a text list really are.
@@ -79,6 +53,58 @@ def _against(list_path: str, entries: List[str]) -> List[str]:
         entry = os.path.expandvars(os.path.expanduser(entry))
         out.append(entry if os.path.isabs(entry)
                    else os.path.join(root, entry))
+    return out
+
+
+def _is_list_file(path: str) -> bool:
+    """
+    Whether this entry is a text list to read rather than a file to search.
+
+    Every file that is not audio has always been one: -q and -s take a text file
+    of any extension, and a non-audio file means nothing else to them. The file
+    has to exist; a name that only looks like one is left to the caller, which
+    reports it as not found.
+    """
+    return _is_file(path) and not _is_audio(path)
+
+
+def _flatten_specs(specs: List[str], empty: str) -> List[str]:
+    """
+    Replaces every text list, at whatever depth it was named, with the entries
+    it holds.
+
+    A list may name another list, and that one a third: every list is read at
+    most once, so lists that name each other — or a list that names itself —
+    end the walk instead of going round it forever, and the same list named
+    twice adds its entries once. The files themselves are de-duplicated further
+    down on the same principle: the same file found twice is kept once.
+
+    The order is the order the paths were written in: the entries of a list
+    take the place of the list itself, at whatever depth they were found. An
+    empty list named on the command line is an error (`empty` says what is
+    missing); an empty list named by another list simply adds nothing.
+    """
+    out: List[str] = []
+    seen: set = set()               # the lists already read, by real path
+    # A stack rather than recursion: a chain of lists has no promised depth, and
+    # a folder of lists that each names the next one would meet the interpreter's
+    # own recursion limit before it ran out of lists.
+    pending: List[Tuple[str, bool]] = [(spec, True) for spec in reversed(specs)]
+    while pending:
+        entry, top = pending.pop()
+        path = os.path.expanduser(entry)
+        if not _is_list_file(path):
+            out.append(entry)
+            continue
+        key = os.path.normcase(os.path.abspath(path))
+        if key in seen:
+            continue
+        seen.add(key)
+        more = read_source_list(path)
+        if not more and top:
+            raise FileNotFoundError(f"{entry} is empty — {empty}")
+        # reversed, because the stack hands them back in the written order
+        pending.extend((e, False) for e in reversed(_against(path, more)))
     return out
 
 
@@ -289,6 +315,10 @@ def resolve_source_records(specs, recursive: bool = True
                                     from the folder the list itself is in)
         -s library loop.flac "G:\\music\\reprises" D:\\more\\*.wav
 
+    A list may name another list, and that one a third: see _flatten_specs,
+    which reads every list once, so lists that name each other cannot go round
+    forever and a list named twice adds its entries once.
+
     All the entries end up under ONE base folder: the deepest directory that
     contains every file found. Names stay relative to it, which is what the
     report works with. When the files sit on different drives there is no such
@@ -301,21 +331,7 @@ def resolve_source_records(specs, recursive: bool = True
     folder a file belongs to when two of them could take it.
     """
     specs = _as_specs(specs)
-    entries: List[str] = []
-    for spec in specs:
-        path = os.path.expanduser(spec)
-        if _is_pattern(path):
-            entries.append(spec)
-        elif _is_dir(path):
-            entries.append(path)
-        elif _is_file(path) and not _is_audio(path):
-            more = read_source_list(path)    # a text file with a list
-            if not more:
-                raise FileNotFoundError(
-                    f"{spec} is empty - nothing to search.")
-            entries.extend(_against(path, more))
-        else:
-            entries.append(spec)
+    entries = _flatten_specs(specs, "nothing to search.")
 
     abs_paths: List[str] = []
     records: List[Tuple[str, List[str]]] = []
@@ -367,24 +383,22 @@ def resolve_queries(specs, recursive: bool = True,
         -q my_queries.txt         (a relative entry counts from the folder the
                                    list itself is in)
 
-    All of it ends up in one flat list of query files. The second value is the
-    name of the run: the folder name, the stem of a single file, and for
-    several paths the folder they share or the names of the first two.
+    A list may name another list, at any depth, and every list is read once —
+    see _flatten_specs. All of it ends up in one flat list of query files, with
+    no file twice. The second value is the name of the run: the folder name, the
+    stem of a single file, and for several paths the folder they share or the
+    names of the first two.
     """
     specs = _as_specs(specs)
     paths: List[str] = []
     silent: List[str] = []          # folders that hold no audio at all
-    for spec in specs:
-        path = os.path.expanduser(spec)
+    for entry in _flatten_specs(specs, "no queries in it."):
+        path = os.path.expandvars(os.path.expanduser(entry))
         if _is_pattern(path):
             hits = sorted(glob.glob(path, recursive=recursive))
             if not hits:
-                raise FileNotFoundError(f"No files matched {spec!r}.")
+                raise FileNotFoundError(f"No files matched {entry!r}.")
             sub = hits
-        elif os.path.isfile(path) and not _is_audio(path):
-            sub = _against(path, read_source_list(path))
-            if not sub:
-                raise FileNotFoundError(f"{spec} is empty — no queries in it.")
         else:
             sub = [path]
         for e in sub:

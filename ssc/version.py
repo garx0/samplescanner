@@ -23,7 +23,7 @@ from __future__ import annotations
 # --------------------------------------------------------------------------- #
 # CHANGE THIS LINE вЂ” and only this line вЂ” when the program gets a new version
 # --------------------------------------------------------------------------- #
-VERSION = "0.3"
+VERSION = "0.4"
 
 # The name it is distributed under. Not part of the number, but it belongs to the
 # same question, so it is answered here too.

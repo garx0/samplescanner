@@ -14,8 +14,8 @@ from ssc.config import (EQUIV_GAP, EQUIV_MIN_SIM, EQUIV_TOL,
 from ssc.format import fmt_time
 from ssc.index import SearchIndex
 from ssc.pitch import fmt_semitones
-from ssc.search import (Candidate, _margins, export_decision, find_match,
-                        is_confident, verdict)
+from ssc.search import (Candidate, CoarseInfo, _margins, export_decision,
+                        find_match, is_confident, verdict)
 
 @dataclass
 class Hit:
@@ -69,6 +69,11 @@ class Report:
     # saying that it had been written down before — the reader of a verdict
     # should not have to have been watching the log. See print_saved.
     exported_lines: List[str] = field(default_factory=list)
+    # what the coarse search over the index picked, for the files that reached
+    # the precise stage. It is what says whether a sample could have been
+    # found at that stage at all, and how many candidates a file may offer
+    # there — the question the detailed report is written for.
+    coarse: CoarseInfo = field(default_factory=CoarseInfo)
 
     @property
     def score(self) -> float:
@@ -98,7 +103,7 @@ def analyse_query(label: str, index: SearchIndex,
     with the other queries of the same walk over the index — see
     coarse_search_many.
     """
-    best, final, _per_file = find_match(
+    best, final, _per_file, coarse = find_match(
         index, qfeats, top_n=top_n,
         duration=query_duration or duration, query_x=query_x,
         coarse_result=coarse_result)
@@ -151,7 +156,7 @@ def analyse_query(label: str, index: SearchIndex,
         margin_local=margin_local, margin_file=margin_file,
         equivalents=equivalents,
         runner=next((c for c in final if c is not best), None),
-        final=final)
+        final=final, coarse=coarse)
 
 
 def print_report(rep: Report, index: SearchIndex, top_n: int = 5,

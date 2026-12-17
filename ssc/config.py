@@ -86,7 +86,7 @@ EPS = 1e-12
 # --------------------------------------------------------------------------- #
 # The full feature bank (3 resolutions, 5.8 ms hop) costs ~700 KB per second
 # of audio, i.e. ~165 GB for a 12 GB mp3 collection — that does not fit in
-# memory. So the wide search runs off a "coarse" index: one resolution,
+# memory. So the coarse search runs off a "coarse" index: one resolution,
 # 23 ms hop, float16. Chosen on the test data: with n_fft=1024, hop=512 and
 # 48 bands the true position reliably lands at the top of the profile, while
 # the index is 166x smaller. Only one file is loaded into RAM at a time.
@@ -111,11 +111,18 @@ FINE_PAD = 1.0             # s, margin when re-reading a candidate window
 # for a query — a query is left exactly as long as it is, because padding it
 # costs more than it buys (see fine_verify for the case this is about).
 FINE_MIN_SAMPLES = 4 * 2048
-FINE_CANDIDATES = 24       # how many candidates go to the precise pass
-COARSE_PER_MEMBER = 6      # peaks taken from each coarse feature
-FINE_MAX_TOTAL = 128       # ceiling on the shortlist; every file gets one peak
-                           # until the budget is used up, which is what keeps a
-                           # true match from being out-zoned by other files
+# The coarse search offers each file a number of peaks that grows with its
+# length: per_file = max(1, round(--depth), round(duration * --depth / 300)).
+# 300 s is how much audio one peak is expected to cover; --depth scales the
+# whole thing. The precise pass then gets a fixed share of every peak the wide
+# search kept, but never fewer than the minimum below. Whoever uses these reads
+# them from this module at the moment of use, so a value set after the parse
+# applies to the whole run.
+FINE_DEPTH = 1.0            # --depth: scales the peaks a file may offer
+FINE_DEPTH_SECONDS = 300.0  # one peak per this many seconds of audio
+FINE_BUDGET_FRACTION = 0.08  # share of the coarse search's peaks verified
+FINE_BUDGET_MIN = 128       # ... but never fewer than this many
+ROUND_ROBIN = False         # --roundrobin: one peak per file at a time
 # The precise pass reads one window per candidate, and starting ffmpeg for one
 # costs several times what decoding that window does (measured: 57 ms of the
 # 77 ms a candidate takes). So the windows of a whole batch go through one ffmpeg
@@ -126,6 +133,17 @@ BATCH_WINDOWS = 32         # windows per ffmpeg; more is barely quicker and the
                            # command line grows with every one of them
 BATCH_MAX_COMMAND = 8000   # characters of command line per ffmpeg, a collection
                            # path being repeated once per input
+# A read of one precise-pass window must not be able to stop a run. ffmpeg can
+# wait forever on a damaged file, on a network path that went away, or on a seek
+# the demuxer never returns from - and a stuck read is invisible: the candidate
+# bar is stepped only after the windows are in memory, so it sits at zero with no
+# sign of life. A read that overruns is turned into "this window could not be
+# decoded", the answer a window that comes back empty already gets (r=-1), and
+# the run goes on. The values are generous on purpose: a window is the query
+# length plus FINE_PAD on each side, and a healthy read of it never takes
+# minutes; a batch of up to BATCH_WINDOWS gets twice as long as one window.
+PRECISE_READ_TIMEOUT = 120.0   # s, one window (one ffmpeg)
+PRECISE_GROUP_TIMEOUT = 240.0  # s, one batched ffmpeg of many windows
 # 2 is the shared cache tree: cache/<X>_/<Y>_/ with a manifest per <Y> that
 # records which library folder it stands for. Version 1 indexes are NOT read -
 # see the migration in ssc/cache.py's design notes - so a user with a v1 cache
@@ -226,4 +244,3 @@ EXTRACT_PAD = 0.5
 # Extra audio around it is harmless context, whereas losing the sample itself
 # would be a real cut. Nothing about the index or the search changes.
 EXPORT_PREROLL = 1.75 * COARSE_HOP / SAMPLE_RATE   # ≈41 ms
-

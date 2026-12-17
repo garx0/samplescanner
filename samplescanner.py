@@ -55,7 +55,7 @@ Method
 Large collections
 -----------------
 The full feature bank costs ~700 KB per second of audio (for a 12 GB mp3
-collection that is 165 GB), so the wide search runs off a compact on-disk
+collection that is 165 GB), so the coarse search runs off a compact on-disk
 "coarse" index (one resolution, 23 ms hop, float16 — 4.2 KB/s of audio).
 Only the shortlisted candidates are re-read from the original files and
 scored with the full bank, so all reported numbers and thresholds stay
@@ -97,12 +97,13 @@ from ssc.config import (COARSE_BANDS, COARSE_HOP, DEFAULT_BATCH,
                         EQUIV_TOL, EXPORT_MIN_MARGIN, EXPORT_MIN_SIM, HOP,
                         INDEX_SIZE_WARN, INTERMEDIATE_SUBDIR, LOG_PREFIX,
                         ROUND_STOP_SHARE, SAMPLE_RATE, UNSURE_MIN_SIM)
-from ssc import cache
+from ssc import cache, config
 from ssc.export import export_report, results_folder
 from ssc.features import logmel_bank
 from ssc.format import fmt_duration, fmt_elapsed, fmt_size, fmt_time
 from ssc.index import (CoarseIndex, CoarseCandidate, IndexPlan, SearchIndex,
-                       coarse_search_many, format_plan)
+                       coarse_search_many, format_plan, library_rough,
+                       scan_workers)
 from ssc.inputs import (resolve_queries, resolve_source_records,
                         resolve_sources, top_folders)
 from ssc.paths import ensure_writable_dir
@@ -111,6 +112,7 @@ from ssc.pitch import (fmt_semitones, group_end, normalise_pitch_args,
 from ssc.progress import INTERVAL, Progress
 from ssc.report import (Report, fit_name, name_column_width, print_report,
                         report)
+from ssc.report_files import PitchBlock, RunReports
 from ssc.search import Candidate
 from ssc.selftest import selftest
 from ssc.status import flash, is_status
@@ -158,7 +160,8 @@ def verify_bar(total: int, whose: str, interval: float):
     if interval < 0:
         return None
     return Progress(total, text=f"{VERIFY_MARK} candidates of current {whose}",
-                    interval=interval, unit="candidates").start()
+                    interval=interval, unit="candidates",
+                    unit_one="candidate").start()
 
 
 def verdict_note(nbatch: int) -> str:
@@ -197,14 +200,12 @@ def confirm_large_index(args, plan: IndexPlan) -> bool:
     started the program is the one that answers. Anything that is not a yes
     counts as a no, and a closed stdin counts as a no too: nobody is there, so
     the safe answer is not to spend gigabytes on their behalf. Without the flag
-    — from a terminal, where there is nobody to ask — the size is announced and
-    the answer is yes.
+    the size is announced and the answer is yes.
     """
     size = fmt_size(plan.bytes_estimate)
     if not args.confirm_large_index:
         print(f"WARNING   : the index of this collection will take about "
-              f"{size}, which is a lot of disk — building it anyway "
-              f"(the window asks before it does)")
+              f"{size}, which is a lot of disk — building it anyway")
         return True
     print(f"{CONFIRM_MARKER} the index of this collection will take about "
           f"{size} — that is a lot of disk. Build it anyway? [y/N]")
@@ -362,7 +363,8 @@ def walk_shifts(shifts: List[Shift], index: SearchIndex, args,
                                    for sh in shifts], progress=bar,
                                   verify=lambda total: verify_bar(
                                       total, whose, args.progress_interval),
-                                  walk_done=close_bar)
+                                  walk_done=close_bar,
+                                  workers=args.workers)
     finally:
         # close_bar has already run at the end of the walk; this is only here
         # for the walk that raises before getting there, and closing twice
@@ -534,6 +536,21 @@ class BatchQuery:
             sh = prepare_shift(self.label, self.x, pitches[at], args.no_trim)
             self.shifts[at] = sh
         return sh
+
+
+def pitch_blocks(query: BatchQuery) -> List[PitchBlock]:
+    """
+    The pitches of a query that were searched, one block each.
+
+    A shift nobody got to has no report and is not in the list: the lazy rule
+    stops a query at its first confident shift, and the shifts after it were
+    never searched, so there is nothing of them to report.
+    """
+    blocks: List[PitchBlock] = []
+    for sh in query.shifts:
+        if sh is not None and sh.rep is not None:
+            blocks.append(PitchBlock(pitch=sh.pitch, rep=sh.rep))
+    return blocks
 
 
 def take(query: BatchQuery, sh: Shift, index: SearchIndex, args,
@@ -827,7 +844,8 @@ def show_shift(query: BatchQuery, headed: bool) -> bool:
 
 def solve_batch(queries: List[BatchQuery], index: SearchIndex, args,
                 pitches: List[float], lazy: bool, run_dir: str,
-                unsure_dir: str, s_base: str, noted: Dict[str, bool]) -> None:
+                unsure_dir: str, s_base: str, noted: Dict[str, bool],
+                reports: RunReports) -> None:
     """
     Answers a whole batch, one walk of the collection at a time, and leaves
     every query of it ready to be reported.
@@ -906,6 +924,9 @@ def solve_batch(queries: List[BatchQuery], index: SearchIndex, args,
                  len(queries))
             q.next += 1
             q.done = q.done or q.next >= len(pitches)
+            # the candidates of this pitch are on disk before the next walk
+            # starts, so a sweep that is stopped halfway still has them
+            reports.partial(q.label, pitch_blocks(q))
             if q.found_confident and not q.told:
                 # the lazy rule has decided this query: its match is written
                 # down now, because the rest of the sweep may take hours and
@@ -938,7 +959,8 @@ def solve_batch(queries: List[BatchQuery], index: SearchIndex, args,
 
 def sweep(queries: List[Tuple[str, Optional[np.ndarray]]],
           index: SearchIndex, args, pitches: List[float], lazy: bool,
-          run_dir: str, unsure_dir: str, s_base: str
+          run_dir: str, unsure_dir: str, s_base: str,
+          reports: RunReports
           ) -> Tuple[List[Tuple[str, Report]], List[Tuple[str, str]],
                      int, float]:
     """
@@ -988,11 +1010,11 @@ def sweep(queries: List[Tuple[str, Optional[np.ndarray]]],
                 failed.append((label, str(exc)))
         if batched:
             solve_batch(batch, index, args, pitches, lazy, run_dir,
-                        unsure_dir, s_base, noted)
+                        unsure_dir, s_base, noted, reports)
         else:
             for query in batch:
                 search_one(query, index, args, pitches, lazy, run_dir,
-                            unsure_dir, s_base, noted)
+                           unsure_dir, s_base, noted, reports)
         nbatch = len(batch)
         batch_time = sum(q.t_sum for q in batch)
         for query in batch:
@@ -1004,12 +1026,20 @@ def sweep(queries: List[Tuple[str, Optional[np.ndarray]]],
             failed.extend(errs)
             if rep is not None:
                 results.append((query.label, rep))
+            # the two files of this query: the list of every candidate (written
+            # whatever the run was asked for) and, with --report, the detailed
+            # report of this query on its own
+            blocks = pitch_blocks(query)
+            why = (query.errs[0][1] if query.errs else "")
+            reports.query(query.label, blocks, rep, why=why)
+            reports.write_detailed(query.label, blocks, rep, why=why)
     return results, failed, attempts, t_search_all
 
 
 def search_one(query: BatchQuery, index: SearchIndex, args,
                pitches: List[float], lazy: bool, run_dir: str,
-               unsure_dir: str, s_base: str, noted: Dict[str, bool]) -> None:
+               unsure_dir: str, s_base: str, noted: Dict[str, bool],
+               reports: RunReports) -> None:
     """
     One query, one shift, one walk of the collection: the order for a collection
     that has no on-disk index to share between the queries.
@@ -1032,6 +1062,7 @@ def search_one(query: BatchQuery, index: SearchIndex, args,
         query.next += 1
         query.done = query.next >= len(pitches)
         take(query, sh, index, args, pitches, lazy, True, 1)
+        reports.partial(query.label, pitch_blocks(query))
         if query.found_confident and not query.told:
             query.told = True
             report_intermediate(query, index, args, run_dir, unsure_dir, s_base, noted)
@@ -1240,6 +1271,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                          "(recursive traversal by default)")
     ap.add_argument("--top", type=int, default=5,
                     help="how many candidates to print in -v")
+    ap.add_argument("--report", action="store_true",
+                    help="write a detailed report of every query into the run "
+                         "folder: one file per query, with every pitch of it, "
+                         "every candidate of that pitch and the metrics the "
+                         "decision was made of — for looking at how the "
+                         "search works, not for reading")
+    ap.add_argument("--depth", type=float, default=config.FINE_DEPTH,
+                    metavar="X",
+                    help="how many peaks the coarse search offers one file, "
+                         "scaled by its length: max(1, round(depth), "
+                         "round(duration*depth/300)) "
+                         f"(default {config.FINE_DEPTH:g}); raising it gives "
+                         "a long file more chances, at the cost of a longer "
+                         "precise pass")
+    ap.add_argument("--roundrobin", action="store_true",
+                    help="fill the precise-pass budget one peak per file at a "
+                         "time (the older order) instead of taking the "
+                         "globally highest z")
     ap.add_argument("--only", default=None, metavar="SUBSTR",
                     help="index only the source files whose name contains "
                          "this substring, and only the queries of a -q folder "
@@ -1289,14 +1338,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                          f"genuinely ambiguous (default {EQUIV_GAP})")
     ap.add_argument("-j", "--jobs", type=int, default=0,
                     help="threads used when indexing (0 = auto)")
+    ap.add_argument("-w", "--workers", type=int, default=0, metavar="N",
+                    help="threads used for the library scan and the precise "
+                         "check: 0 (default) picks a count automatically, 1 "
+                         "does one file and one group of windows at a time, "
+                         "any other number is that many. More threads speed up "
+                         "a search but keep the features of more long files and "
+                         "the audio of more groups in memory at once. Index "
+                         "building has its own -j/--jobs")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="verbose output")
     ap.add_argument("--confirm-large-index", action="store_true",
                     help="when the index of the collection would take more than "
                          f"{INDEX_SIZE_WARN // 1024 ** 3} GB, stop and wait for "
-                         "a yes on stdin (the window adds this by itself and "
-                         "puts the question in a dialog; from a terminal the "
-                         "size is only announced)")
+                         "a yes on stdin (without it the size is only announced)")
     ap.add_argument("-p", "--pitch", nargs="+", default=None, metavar="ST",
                     help="search the query at these pitch shifts, in semitones: "
                          "--pitch -1 0 1 2, or a range --pitch=-2:3:0.5 "
@@ -1366,7 +1421,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # settled once, here, so that everything below reads the order that will
     # really be walked rather than the one that was asked for
     args.pitchbatch = resolve_pitchbatch(args.pitchbatch, args.nonlazy)
+    if args.depth <= 0:
+        ap.error("--depth must be greater than 0")
+    if args.workers < 0:
+        ap.error("--workers must be 0 (auto) or a positive number")
+    # The wide and the precise stage read these from ssc.config the moment they
+    # use them, so a value set here holds for the whole run, reports included.
+    config.FINE_DEPTH = args.depth
+    config.ROUND_ROBIN = args.roundrobin
 
+    reports: Optional[RunReports] = None
     try:
         if args.selftest:
             st_base, st_names, _ = resolve_sources(
@@ -1423,9 +1487,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # first line of the run, and so the first line of the log: a log that
         # says which build wrote it answers "what was this?" on its own, months
         # later, without anybody having to remember which exe it came from
+        # The list of every candidate of the run is written whatever the run
+        # was asked for: the console shows five of them per query, and a
+        # collection that holds the same recording several times hides the
+        # second copy behind the first. The detailed report of every query is
+        # written only with --report.
+        reports = RunReports(run_dir, run_suffix, s_base, detailed=args.report)
         print(version_line())
         print(f"RESULTS   : {run_dir}\\")
         print(f"LOG       : {log_path}")
+        print(f"CANDIDATES: {reports.candidates_path}")
+        if args.report:
+            print("REPORTS   : a detailed report of every query, in the run "
+                  "folder")
         if args.no_export:
             print("FRAGMENTS : not cut (--no-export) — this log is written "
                   "all the same")
@@ -1527,9 +1601,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             order = (f"the whole collection is scanned in rounds, one pitch "
                      f"at a time")
         print(f"Order     : {order}", flush=True)
+        n_rough, budget = library_rough(coarse.entries)
+        print(f"Candidates: the coarse search keeps {n_rough} peak(s) "
+              f"(depth {config.FINE_DEPTH:g}: max(1, round(depth), "
+              f"round(duration*depth/300)) per file), up to {budget} per query and "
+              f"pitch go to the precise pass "
+              f"({'round-robin' if config.ROUND_ROBIN else 'highest z'})",
+              flush=True)
+        n_scan = scan_workers(args.workers)
+        if args.workers == 1:
+            scan_text = "1 thread (one at a time)"
+        else:
+            scan_text = f"{n_scan} thread{'s' if n_scan != 1 else ''}"
+            if args.workers == 0:
+                scan_text += " (auto)"
+        print(f"Workers   : {scan_text}", flush=True)
 
         results, sweep_failed, attempts, t_search_all = sweep(
-            queries, index, args, pitches, lazy, run_dir, unsure_dir, s_base)
+            queries, index, args, pitches, lazy, run_dir, unsure_dir, s_base,
+            reports)
         failed.extend(sweep_failed)
 
         if len(results) > 1:
@@ -1598,6 +1688,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stderr = tee.stderr_backup
             tee.flush()
             tee.close()
+        # the same for the list of candidates: a run that died halfway keeps
+        # what it had found
+        if reports is not None:
+            reports.close()
 
 
 if __name__ == "__main__":

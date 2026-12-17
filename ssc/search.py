@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 from ssc.config import (CANDIDATES_PER_FILE, CANDIDATES_PER_MEMBER,
@@ -26,16 +26,43 @@ from ssc.index import SearchIndex, SourceIndex, coarse_search, fine_verify
 class Candidate:
     file_name: str
     frame: int
-    fused_z: float            # z-sum of the bank (wide search)
+    fused_z: float            # z-sum of the bank (coarse search)
     similarity: float = 0.0   # cosine similarity (the final metric)
     frame_support: float = 0.0
     best_frame: int = 0       # refined offset (whole frames)
     exact_frame: float = 0.0  # same with sub-frame interpolation
     refined: bool = False
+    # where the coarse search pointed when it picked this moment. It is the
+    # rough position, before the precise pass moved it — and it is what says
+    # which of the coarse candidates of that file this one is.
+    coarse_time: float = 0.0
     # repetitiveness: if a break/loop plays around, the same material gives
     # several equal-quality positions. In that case we report the earliest.
     period: Optional[float] = None        # repeat period, s (None = no repeat)
     occurrences: Optional[List[Tuple[float, float]]] = None  # [(time, r), ...]
+
+
+@dataclass
+class CoarseInfo:
+    """
+    What the coarse search over the index saw, for the files that mattered.
+
+    The coarse search picks a few candidates in every file of the collection and
+    the shortlist that goes to the precise stage is drawn from those. Which
+    ones of a file were picked, and how they scored against each other, is
+    what says whether a sample could be found at that stage at all — and it is
+    normally thrown away, because the precise pass decides everything.
+
+    Only the files that reached the precise stage are kept: the rest of the
+    collection says nothing about the question, and there are tens of
+    thousands of them.
+    """
+    # file -> the candidates the coarse search picked in it, best first:
+    # (time in the source, s, and the score it gave them)
+    per_file: Dict[str, List[Tuple[float, float]]] = field(default_factory=dict)
+    total: int = 0           # candidates the coarse search picked, in all
+    files: int = 0           # files it picked at least one in
+    files_scanned: int = 0   # files of the collection it went over
 
 
 def _fit_profile(prof: np.ndarray, n: int) -> np.ndarray:
@@ -190,7 +217,8 @@ def find_match(index: SearchIndex,
                top_n: int = 5, duration: float = 0.0,
                query_x: Optional[np.ndarray] = None,
                coarse_result: Optional[Tuple[List, List]] = None
-               ) -> Tuple[Candidate, List[Candidate], Dict[str, np.ndarray]]:
+               ) -> Tuple[Candidate, List[Candidate], Dict[str, np.ndarray],
+                          CoarseInfo]:
     if index.coarse is not None:
         if query_x is None:
             raise RuntimeError("searching the on-disk index requires the raw "
@@ -222,14 +250,15 @@ def find_match(index: SearchIndex,
     for c in final:
         c.exact_frame = refine_subframe(per_file_score[c.file_name], c.frame)
     _detect_repetition(final[0], per_file_score, index, qviews)
-    return final[0], final, per_file_score
+    return final[0], final, per_file_score, CoarseInfo()
 
 
 def _find_match_disk(index: SearchIndex,
                      qfeats: Dict[Tuple[int, int], np.ndarray],
                      top_n: int, duration: float, query_x: np.ndarray,
                      coarse_result: Optional[Tuple[List, List]] = None
-                     ) -> Tuple[Candidate, List[Candidate], Dict[str, np.ndarray]]:
+                     ) -> Tuple[Candidate, List[Candidate], Dict[str, np.ndarray],
+                                CoarseInfo]:
     """
     Search over the on-disk index: a coarse shortlist of candidates, then a
     precise check of each by re-reading a window from the original file. The
@@ -239,12 +268,16 @@ def _find_match_disk(index: SearchIndex,
     `coarse_result` is that shortlist, already computed: a sweep that answers
     several queries in one walk over the index hands it in rather than have it
     walked again. It is the same list the walk would have produced here.
+
+    The coarse search's own candidates come back with it: they are what says
+    whether a sample could be found at that stage at all, and the report the
+    program writes says so (see CoarseInfo).
     """
     duration = duration or max(
         (m.shape[0] for m in qfeats.values()), default=1) * HOP / SAMPLE_RATE
     if coarse_result is None:
         coarse_result = coarse_search(index.coarse, query_x, qfeats, duration)
-    fine, _rough = coarse_result
+    fine, rough = coarse_result
     if not fine:
         raise RuntimeError("The coarse search found no candidates — the query "
                            "is possibly too short.")
@@ -256,12 +289,41 @@ def _find_match_disk(index: SearchIndex,
             fused_z=c.coarse_z, similarity=c.similarity,
             frame_support=c.frame_support, best_frame=int(round(
                 c.refined_time * SAMPLE_RATE / HOP)),
-            exact_frame=c.refined_time * SAMPLE_RATE / HOP))
+            exact_frame=c.refined_time * SAMPLE_RATE / HOP,
+            coarse_time=c.time))
     final.sort(key=lambda c: -c.similarity)
     best = final[0]
     if best.similarity > 0:
         _detect_repetition_disk(best, final, index, qfeats, duration)
-    return best, final, {}
+    return best, final, {}, _coarse_info(rough, fine, index)
+
+
+def _coarse_info(rough: List, fine: List, index: SearchIndex) -> CoarseInfo:
+    """
+    What the coarse search picked, kept for the files that reached the precise
+    stage.
+
+    The coarse search picks candidates in every file of the collection, and only
+    the ones of the files that reached the precise stage are kept: the rest
+    say nothing about the question the report answers, and there are tens of
+    thousands of them.
+    """
+    wanted = {c.file_name for c in fine}
+    per_file: Dict[str, List[Tuple[float, float]]] = {}
+    files = 0
+    for c in rough:
+        if c.file_name not in wanted:
+            continue
+        lst = per_file.get(c.file_name)
+        if lst is None:
+            lst = per_file[c.file_name] = []
+            files += 1
+        lst.append((c.time, c.coarse_z))
+    for lst in per_file.values():
+        lst.sort(key=lambda t: -t[1])
+    scanned = len(index.coarse.entries) if index.coarse is not None else 0
+    return CoarseInfo(per_file=per_file, total=len(rough), files=files,
+                      files_scanned=scanned)
 
 
 def _detect_repetition_disk(best: Candidate, final: List[Candidate],
@@ -315,7 +377,15 @@ def _detect_repetition_disk(best: Candidate, final: List[Candidate],
         if any(abs(x - t) <= LOOP_TOL for x in known):
             t -= period
             continue
-        tt, sim, _sup = fine_verify(entry, t, duration, qviews_full)
+        try:
+            tt, sim, _sup = fine_verify(entry, t, duration, qviews_full)
+        except RuntimeError:
+            # the earlier occurrence falls into a damaged stretch of the file:
+            # it cannot be measured, and that is no reason to lose the answer
+            # that was already found
+            checked += 1
+            t -= period
+            continue
         checked += 1
         if sim >= top - 0.05:
             occ.append((tt, sim))
@@ -621,4 +691,3 @@ def _margins(best: Candidate, final: List[Candidate],
         (margin_score(c.similarity, c.frame_support) for c in same),
         default=-1.0)
     return m_local, m_file, equivalents
-

@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 import subprocess
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Set, Tuple
 import numpy as np
 from scipy.signal import resample_poly
 from ssc.config import (AUDIO_EXTENSIONS, BATCH_MAX_COMMAND, BATCH_WINDOWS,
@@ -30,8 +30,24 @@ SUBPROCESS_FLAGS = ({"creationflags": subprocess.CREATE_NO_WINDOW}
                     if os.name == "nt" else {})
 
 
+class AudioTimeout(RuntimeError):
+    """A read that did not finish inside the timeout it was given."""
+
+
 def run_hidden(cmd: List[str], **kwargs) -> subprocess.CompletedProcess:
-    """subprocess.run without a console window flashing up on Windows."""
+    """
+    subprocess.run without a console window flashing up on Windows.
+
+    stdin is /dev/null unless the caller supplies its own. ffmpeg reads the
+    keyboard when stdin is an open pipe - which is what a program started from
+    another program (the window, a launcher, a script) often hands to it - and a
+    pipe that never closes leaves it waiting forever. Reading audio files never
+    needs stdin; the one caller that does send data on it (the fragment writer)
+    passes `input=`, which subprocess turns into a pipe of its own, so that call
+    is left alone.
+    """
+    if "input" not in kwargs and "stdin" not in kwargs:
+        kwargs["stdin"] = subprocess.DEVNULL
     return subprocess.run(cmd, **SUBPROCESS_FLAGS, **kwargs)
 
 
@@ -88,31 +104,121 @@ def ffmpeg_bin() -> str:
 
 def load_audio(path: str, sr: int = SAMPLE_RATE, channels: int = 1,
                start: Optional[float] = None,
-               duration: Optional[float] = None) -> np.ndarray:
+               duration: Optional[float] = None,
+               timeout: Optional[float] = None) -> np.ndarray:
     """
     Decodes a file to float32. If start/duration are given, only that slice
     is read (fast seek). With channels>1 returns (samples, channels).
+
+    `timeout` bounds each ffmpeg call: a read that overruns is reported as a
+    RuntimeError, the same answer a file that cannot be decoded gets, so one
+    stuck seek cannot hang a search. None waits as long as it takes, which is
+    what indexing a whole file needs (such a file may be hours long).
+
+    A seek can be refused by a file that decodes from its beginning quite
+    happily, and then the whole search used to fall over it. The usual case is
+    a FLAC whose seek table no longer matches the stream: a long quiet tail
+    compresses into a few tiny frames, the byte position ffmpeg estimates for
+    a moment there lands past the audio, and the demuxer gives up with
+    "read_timestamp() failed in the middle" - while every player, which simply
+    decodes from the start, opens the file fine. Such a window is read the
+    same way here: seek to a point before it and cut the lead-in out of the
+    decoded stream (a second -ss, after the input). The audio that comes out
+    is the same, only a file that failed the fast way pays for it, and the
+    first attempt - the fast one - stays as it was for everything else.
     """
-    cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error"]
-    if start is not None:
-        cmd += ["-ss", f"{max(0.0, start):.6f}"]
-    if duration is not None:
-        cmd += ["-t", f"{max(0.0, duration):.6f}"]
-    cmd += ["-i", path, "-f", "f32le", "-acodec", "pcm_f32le",
-            "-ac", str(channels), "-ar", str(sr), "-"]
-    proc = run_hidden(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if proc.returncode != 0 or not proc.stdout:
+    try:
+        proc = _read_ffmpeg(path, sr, channels, start, None, duration, timeout)
+    except subprocess.TimeoutExpired:
+        raise _timed_out(path, timeout)
+    if not _read_ok(proc) and start is not None:
+        tried = set()
+        for back in (30.0, 300.0, start):
+            back = min(back, start)
+            if back <= 0.0 or back in tried:
+                continue
+            tried.add(back)
+            try:
+                proc = _read_ffmpeg(path, sr, channels, start - back, back,
+                                    duration, timeout)
+            except subprocess.TimeoutExpired:
+                # a retry exists for a seek the demuxer refused, not for one it
+                # never returns from: another timeout cannot help, and the file
+                # has already had its chance
+                raise _timed_out(path, timeout)
+            if _read_ok(proc):
+                break
+    if not _read_ok(proc):
+        why = _stderr_summary(proc)
         raise RuntimeError(f"ffmpeg could not read {path}:\n"
-                           + proc.stderr.decode("utf-8", "replace").strip())
+                           + (why or "no audio came out of it"))
     x = np.frombuffer(proc.stdout, dtype=np.float32).copy()
     if channels > 1:
         x = x[: (len(x) // channels) * channels].reshape(-1, channels)
     return x
 
 
+def _read_ok(proc: subprocess.CompletedProcess) -> bool:
+    return proc.returncode == 0 and bool(proc.stdout)
+
+
+def _timed_out(path: str, timeout: Optional[float]) -> AudioTimeout:
+    limit = f" in {timeout:g} s" if timeout is not None else ""
+    return AudioTimeout(f"ffmpeg did not finish reading {path}{limit}; "
+                        f"the window was skipped")
+
+
+def _stderr_summary(proc: subprocess.CompletedProcess) -> str:
+    """
+    The first few lines ffmpeg had to say, for a message a human can read.
+
+    A damaged file prints the same decoder complaint hundreds of times, and an
+    error message that carries all of them is a wall no reader gets through -
+    the first lines say what is wrong just as well.
+    """
+    lines = [ln.strip() for ln in
+             proc.stderr.decode("utf-8", "replace").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    shown = lines[:4]
+    text = "\n".join(shown)
+    if len(lines) > len(shown):
+        text += f"\n... ({len(lines) - len(shown)} more line(s) of ffmpeg errors)"
+    return text
+
+
+def _read_ffmpeg(path: str, sr: int, channels: int,
+                 seek_in: Optional[float], skip_out: Optional[float],
+                 duration: Optional[float],
+                 timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+    """
+    One read of a slice. With skip_out None this is the fast form: -t before
+    -i limits how much of the file is read at all. With skip_out set the input
+    seek only has to reach a point before the window, and the lead-in is cut
+    out of the decoded stream instead, which no demuxer can refuse.
+    """
+    cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error"]
+    if seek_in is not None:
+        cmd += ["-ss", f"{max(0.0, seek_in):.6f}"]
+    if skip_out is None and duration is not None:
+        cmd += ["-t", f"{max(0.0, duration):.6f}"]
+    cmd += ["-i", path]
+    if skip_out is not None:
+        cmd += ["-ss", f"{max(0.0, skip_out):.6f}"]
+        if duration is not None:
+            cmd += ["-t", f"{max(0.0, duration):.6f}"]
+    cmd += ["-f", "f32le", "-acodec", "pcm_f32le",
+            "-ac", str(channels), "-ar", str(sr), "-"]
+    return run_hidden(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                      timeout=timeout)
+
+
 def load_audio_many(windows: Sequence[Tuple[str, float, float]],
-                    sr: int = SAMPLE_RATE
-                    ) -> List[np.ndarray]:
+                    sr: int = SAMPLE_RATE,
+                    timeout: Optional[float] = None,
+                    batch_timeout: Optional[float] = None,
+                    skip: Optional[Set[str]] = None
+                    ) -> List[Optional[np.ndarray]]:
     """
     Several windows through ONE ffmpeg, each decoded exactly as load_audio
     would have decoded it on its own.
@@ -120,8 +226,9 @@ def load_audio_many(windows: Sequence[Tuple[str, float, float]],
     One candidate of the precise pass is one ffmpeg, and starting one costs far
     more than decoding a few seconds of audio does: measured at 77 ms a
     candidate, of which 57 ms was the process and 17 ms the feature bank. A
-    search reads up to 128 candidates per shift, so the starts alone cost more
-    than everything else the precise pass does.
+    search reads several hundred candidates per shift by default (a share of
+    every peak the coarse search kept), so the starts alone cost more than
+    everything else the precise pass does.
 
     Each window keeps its own input and its own -ss, so it is decoded from the
     same place by the same decoder state as a read of its own - which is the
@@ -140,12 +247,40 @@ def load_audio_many(windows: Sequence[Tuple[str, float, float]],
     `windows` is a list of (path, start, duration). Falls back to reading the
     windows one by one whenever anything about the batched form is refused,
     which is also what happens when a group holds a single window.
+
+    A window that cannot be read comes back as None instead of losing the whole
+    group: one damaged file among hundreds of candidates must not cost the
+    rest. `timeout` bounds one window's ffmpeg, `batch_timeout` the batched one
+    (see PRECISE_READ_TIMEOUT / PRECISE_GROUP_TIMEOUT).
+
+    `skip` is the set of files whose read has already overrun once. A file in
+    it is not put through another wait: its windows come back as None, and a
+    group that holds one is read one window at a time, so a file that has
+    already cost a full timeout cannot make every later group containing it
+    cost another.
     """
-    out: List[np.ndarray] = []
+    out: List[Optional[np.ndarray]] = []
     for group in _window_groups(windows):
-        out.extend(_read_group(group, sr) or
-                   [load_audio(p, sr=sr, start=s, duration=d)
-                    for p, s, d in group])
+        if skip and any(p in skip for p, _s, _d in group):
+            got = None
+        else:
+            got = _read_group(group, sr, batch_timeout)
+        if got is None:
+            got = []
+            for p, s, d in group:
+                if skip is not None and p in skip:
+                    got.append(None)
+                    continue
+                try:
+                    got.append(load_audio(p, sr=sr, start=s, duration=d,
+                                          timeout=timeout))
+                except AudioTimeout:
+                    if skip is not None:
+                        skip.add(p)
+                    got.append(None)
+                except (RuntimeError, OSError):
+                    got.append(None)
+        out.extend(got)
     return out
 
 
@@ -174,7 +309,8 @@ def _window_groups(windows: Sequence[Tuple[str, float, float]]
 
 
 def _read_group(group: Sequence[Tuple[str, float, float]],
-                sr: int) -> Optional[List[np.ndarray]]:
+                sr: int, timeout: Optional[float] = None
+                ) -> Optional[List[np.ndarray]]:
     """
     One ffmpeg for a group of windows, or None if it would not do it - in which
     case the caller reads them one by one. Refusing is always possible and costs
@@ -199,8 +335,20 @@ def _read_group(group: Sequence[Tuple[str, float, float]],
                  + f"concat=n={len(group)}:v=0:a=1[out]")
     cmd += ["-filter_complex", ";".join(graph), "-map", "[out]",
             "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "1", "-ar", str(sr), "-"]
-    proc = run_hidden(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if proc.returncode != 0 or not proc.stdout:
+    try:
+        proc = run_hidden(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # one stuck input denies the whole batch; the caller falls back to
+        # reading them one by one, where only the stuck one is lost
+        return None
+    # An input ffmpeg refused to seek does not always fail the whole command:
+    # apad then fills the branch with silence and the output has the right
+    # length, which would quietly compare a candidate against silence. Any
+    # error at all (the log level is already "error") rules the batch out, and
+    # the caller reads the windows one by one, where a refused seek is retried
+    # by load_audio.
+    if proc.returncode != 0 or not proc.stdout or proc.stderr.strip():
         return None
     flat = np.frombuffer(proc.stdout, dtype=np.float32)
     if len(flat) < sum(counts):
@@ -461,6 +609,6 @@ def _decode_slice(path: str, start: float, duration: float) -> np.ndarray:
     proc = run_hidden(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if proc.returncode != 0 or not proc.stdout:
         raise RuntimeError(f"ffmpeg could not read the slice of {path}: "
-                           + proc.stderr.decode("utf-8", "replace").strip())
+                           + _stderr_summary(proc))
     return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
